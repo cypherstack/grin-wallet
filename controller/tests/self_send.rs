@@ -107,6 +107,24 @@ fn self_send_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 	api1.post_tx(mask1, &slate, false)?; // mines a block
 	bh += 1;
 
+	// The stored transaction is written in place of a temporary file,
+	// which must not be left behind, and is private to the owner.
+	let saved = PathBuf::from(test_dir).join("wallet1/wallet_data/saved_txs");
+	let names: Vec<_> = std::fs::read_dir(&saved)
+		.unwrap()
+		.map(|e| e.unwrap().file_name().into_string().unwrap())
+		.collect();
+	assert_eq!(names, vec![format!("{}.grintx", slate.id)]);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		let mode = std::fs::metadata(saved.join(&names[0]))
+			.unwrap()
+			.permissions()
+			.mode();
+		assert_eq!(mode & 0o777, 0o600);
+	}
+
 	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 3, false);
 	bh += 3;
 
