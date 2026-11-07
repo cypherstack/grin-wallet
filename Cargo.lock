@@ -2576,6 +2576,7 @@ dependencies = [
  "tor-llcrypto",
  "tor-rtcompat",
  "url",
+ "zeroize",
 ]
 
 [[package]]
