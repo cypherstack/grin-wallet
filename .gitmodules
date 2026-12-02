@@ -1,4 +1,4 @@
 [submodule "grin"]
 	path = grin
 	branch = hardening
-	url = ssh://git@git.cypherstack.com:222/sneurlax/grin.git
+	url = https://github.com/cypherstack/grin.git
