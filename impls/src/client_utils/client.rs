@@ -25,6 +25,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::{Builder, Handle, Runtime};
 
+/// Largest response body accepted from a node or a payment recipient.
+/// The largest legitimate replies, output batches during a scan, are a few
+/// MiB.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads a response body as UTF-8, failing once it exceeds `limit` bytes
+/// rather than buffering whatever the server sends.
+async fn read_body(mut resp: reqwest::Response, limit: usize) -> Result<String, Error> {
+	let too_large = || Error::ResponseError(format!("Response larger than {} bytes", limit));
+	if let Some(len) = resp.content_length() {
+		if len > limit as u64 {
+			return Err(too_large());
+		}
+	}
+	let mut body = Vec::new();
+	while let Some(chunk) = resp
+		.chunk()
+		.await
+		.map_err(|e| Error::ResponseError(format!("Cannot read response: {}", e)))?
+	{
+		if body.len() + chunk.len() > limit {
+			return Err(too_large());
+		}
+		body.extend_from_slice(&chunk);
+	}
+	String::from_utf8(body).map_err(|_| Error::ResponseError("Response is not UTF-8".into()))
+}
+
 // Global Tokio runtime.
 lazy_static! {
 	pub static ref RUNTIME: Arc<Runtime> =
@@ -93,9 +121,13 @@ impl Client {
 		headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 		headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+		// A JSON-RPC endpoint has no reason to redirect. Following one would
+		// let a node or a payment recipient send the wallet's request (its
+		// output commitments, a slate) to any origin the device can reach.
 		let mut builder = Self::configure_tls(
 			ClientBuilder::new()
 				.timeout(request_timeout)
+				.redirect(reqwest::redirect::Policy::none())
 				.default_headers(headers),
 		)?;
 
@@ -104,6 +136,11 @@ impl Client {
 			let proxy = Proxy::all(&format!("{}{}:{}", scheme, addr.ip(), addr.port()))
 				.map_err(|e| Error::Internal(format!("Unable to create proxy: {}", e)))?;
 			builder = builder.proxy(proxy);
+		} else {
+			// Without this reqwest uses the proxy the environment or the
+			// operating system names, which the wallet's settings never
+			// asked for.
+			builder = builder.no_proxy();
 		}
 
 		let client = builder
@@ -279,14 +316,10 @@ impl Client {
 			.await
 			.map_err(|e| Error::RequestError(format!("Cannot make request: {}", e)))?;
 		let status = resp.status();
-		if status.is_client_error() || status.is_server_error() {
+		if status.is_redirection() || status.is_client_error() || status.is_server_error() {
 			return Err(Error::ResponseError(format!("HTTP {}", status)));
 		}
-		let text = resp
-			.text()
-			.await
-			.map_err(|e| Error::ResponseError(format!("Cannot parse response: {}", e)))?;
-		Ok(text)
+		read_body(resp, MAX_RESPONSE_BYTES).await
 	}
 
 	pub fn send_request(&self, req: RequestBuilder) -> Result<String, Error> {
@@ -323,6 +356,7 @@ mod tests {
 			client: Client::configure_tls(
 				ClientBuilder::new()
 					.no_proxy()
+					.redirect(reqwest::redirect::Policy::none())
 					.timeout(Duration::from_secs(5)),
 			)
 			.unwrap()
@@ -335,6 +369,11 @@ mod tests {
 				"401 Unauthorized",
 				"<html>Unauthorized</html>",
 				Err(Error::ResponseError("HTTP 401 Unauthorized".into())),
+			),
+			(
+				"307 Temporary Redirect",
+				"",
+				Err(Error::ResponseError("HTTP 307 Temporary Redirect".into())),
 			),
 		] {
 			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -361,5 +400,159 @@ mod tests {
 			);
 			server.await.unwrap();
 		}
+	}
+
+	/// A client built without a proxy must not pick one up from the
+	/// environment.
+	#[tokio::test]
+	async fn no_proxy_means_a_direct_connection() {
+		// Nothing listens on the discard port here, so a request routed
+		// through this proxy fails.
+		std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+		std::env::set_var("http_proxy", "http://127.0.0.1:9");
+		std::env::set_var("ALL_PROXY", "http://127.0.0.1:9");
+		let client = Client::new(Duration::from_secs(5));
+		std::env::remove_var("HTTP_PROXY");
+		std::env::remove_var("http_proxy");
+		std::env::remove_var("ALL_PROXY");
+		let url = serve_once(
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string(),
+			0,
+		)
+		.await;
+		assert_eq!(
+			client
+				.unwrap()
+				._get_async::<serde_json::Value>(&url, None)
+				.await,
+			Ok(serde_json::json!({}))
+		);
+	}
+
+	/// Serves one response made of `head` followed by `body_len` spaces.
+	async fn serve_once(head: String, body_len: usize) -> String {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		tokio::spawn(async move {
+			let (mut stream, _) = listener.accept().await.unwrap();
+			let mut headers = BufReader::new(&mut stream).lines();
+			while let Some(line) = headers.next_line().await.unwrap() {
+				if line.is_empty() {
+					break;
+				}
+			}
+			let _ = stream.write_all(head.as_bytes()).await;
+			let block = vec![b' '; 4096];
+			let mut left = body_len;
+			while left > 0 {
+				let n = left.min(block.len());
+				if stream.write_all(&block[..n]).await.is_err() {
+					return;
+				}
+				left -= n;
+			}
+		});
+		url
+	}
+
+	async fn body_of(url: &str, limit: usize) -> Result<String, Error> {
+		let resp = Client::configure_tls(reqwest::Client::builder().no_proxy())
+			.unwrap()
+			.build()
+			.unwrap()
+			.get(url)
+			.send()
+			.await
+			.unwrap();
+		read_body(resp, limit).await
+	}
+
+	#[tokio::test]
+	async fn response_size_limit() {
+		let limit = 64 * 1024;
+
+		// Declared length over the limit.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit + 1
+			),
+			limit + 1,
+		)
+		.await;
+		assert!(body_of(&url, limit).await.is_err());
+
+		// No declared length; the body runs past the limit.
+		let url = serve_once(
+			"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+			limit * 4,
+		)
+		.await;
+		assert!(body_of(&url, limit).await.is_err());
+
+		// Exactly the limit is accepted.
+		let url = serve_once(
+			format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				limit
+			),
+			limit,
+		)
+		.await;
+		assert_eq!(body_of(&url, limit).await.unwrap().len(), limit);
+	}
+
+	/// A redirect is reported as an error and never followed: the target
+	/// must not see a request, with or without the proxy-free client.
+	#[tokio::test]
+	async fn redirects_are_not_followed() {
+		let client = Client::new(Duration::from_secs(5)).unwrap();
+		let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let target_url = format!("http://{}", target.local_addr().unwrap());
+		let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let hits2 = hits.clone();
+		tokio::spawn(async move {
+			while let Ok((mut stream, _)) = target.accept().await {
+				hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let _ = stream
+					.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+					.await;
+			}
+		});
+		for status in [
+			"301 Moved Permanently",
+			"302 Found",
+			"307 Temporary Redirect",
+			"308 Permanent Redirect",
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let url = format!("http://{}", listener.local_addr().unwrap());
+			let location = target_url.clone();
+			let server = tokio::spawn(async move {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut headers = BufReader::new(&mut stream).lines();
+				while let Some(line) = headers.next_line().await.unwrap() {
+					if line.is_empty() {
+						break;
+					}
+				}
+				let response = format!(
+					"HTTP/1.1 {}\r\nLocation: {}/v2/foreign\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+					status, location
+				);
+				stream.write_all(response.as_bytes()).await.unwrap();
+			});
+			let res = client
+				.post_async::<_, serde_json::Value>(&url, &serde_json::json!({"a": 1}), None)
+				.await;
+			assert_eq!(
+				res,
+				Err(Error::ResponseError(format!("HTTP {}", status))),
+				"{}",
+				status
+			);
+			server.await.unwrap();
+		}
+		assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 	}
 }

@@ -441,7 +441,14 @@ where
 		.filter(|x| x.root_key_id == *parent_key_id && x.status != OutputStatus::Spent)
 		.collect();
 
-	let tx_entries = retrieve_txs(wallet, None, None, None, Some(&parent_key_id), true)?;
+	// Unconfirmed transactions, including ones cancelled here: cancelling
+	// unlocks the inputs, but a counterparty holding the signed transaction
+	// can still get it mined, so those inputs may already be spent.
+	let tx_entries: Vec<TxLogEntry> =
+		retrieve_txs(wallet, None, None, None, Some(&parent_key_id), false)?
+			.into_iter()
+			.filter(|te| !te.confirmed)
+			.collect();
 
 	// Only select outputs that are actually involved in an outstanding transaction
 	let unspents = match update_all {
@@ -497,12 +504,32 @@ where
 			batch.save(o)?;
 		}
 	}
+	// The receiving half of a self-send shares its slate id with the send,
+	// and the context stored under that id is the send's.
+	let send_pending = match (tx.tx_type.clone(), tx.tx_slate_id) {
+		(TxLogEntryType::TxReceived | TxLogEntryType::TxReverted, Some(slate_id)) => {
+			batch.tx_log_iter()?.filter_map(Result::ok).any(|t| {
+				t.id != tx.id
+					&& t.tx_slate_id == Some(slate_id)
+					&& t.tx_type == TxLogEntryType::TxSent
+					&& !t.confirmed
+			})
+		}
+		_ => false,
+	};
 	match tx.tx_type {
 		TxLogEntryType::TxSent => tx.tx_type = TxLogEntryType::TxSentCancelled,
 		TxLogEntryType::TxReceived | TxLogEntryType::TxReverted => {
 			tx.tx_type = TxLogEntryType::TxReceivedCancelled
 		}
 		_ => {}
+	}
+	// A cancelled transaction is never finalized here, so its signing
+	// context is no longer needed, unless a pending send still uses it.
+	if let Some(slate_id) = tx.tx_slate_id {
+		if !send_pending {
+			batch.delete_private_context(slate_id.as_bytes())?;
+		}
 	}
 	batch.save_tx_log_entry(tx, parent_key_id)?;
 	batch.commit()?;
@@ -610,6 +637,19 @@ where
 							output.mark_reverted();
 						} else {
 							output.mark_spent();
+							// An input of a transaction cancelled here was spent
+							// after all: the counterparty got it mined.
+							let cancelled = batch.tx_log_iter()?.filter_map(Result::ok).find(|t| {
+								Some(t.id) == output.tx_log_entry
+									&& t.parent_key_id == *parent_key_id
+									&& t.tx_type == TxLogEntryType::TxSentCancelled
+							});
+							if let Some(mut t) = cancelled {
+								t.tx_type = TxLogEntryType::TxSent;
+								t.update_confirmation_ts();
+								t.confirmed = true;
+								batch.save_tx_log_entry(t, &parent_key_id)?;
+							}
 						}
 					}
 				}
