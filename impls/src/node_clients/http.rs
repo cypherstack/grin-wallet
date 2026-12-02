@@ -457,4 +457,54 @@ mod tests {
 		let tx2: Transaction = serde_json::from_str(&str).unwrap();
 		assert_eq!(tx1, tx2);
 	}
+	/// Answers one JSON-RPC request with `result` and returns the node URL.
+	fn node_once(result: &'static str) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let (stream, _) = listener.accept().unwrap();
+			let mut reader = BufReader::new(stream);
+			let mut length = 0;
+			loop {
+				let mut line = String::new();
+				reader.read_line(&mut line).unwrap();
+				let line = line.trim_end();
+				if line.is_empty() {
+					break;
+				}
+				if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+					length = v.trim().parse().unwrap();
+				}
+			}
+			let mut body = vec![0; length];
+			reader.read_exact(&mut body).unwrap();
+			let body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#, result);
+			let mut stream = reader.into_inner();
+			write!(
+				stream,
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+				body.len(),
+				body
+			)
+			.unwrap();
+			stream.flush().unwrap();
+		});
+		url
+	}
+
+	// The node reports a rejected transaction as an `Err` result, which
+	// must not read as a successful post.
+	#[test]
+	fn post_tx_reports_node_rejection() {
+		let tx = tx1i1o_v2_compatible();
+		let url = node_once(r#"{"Err":{"Internal":"failed to validate tx"}}"#);
+		let client = HTTPNodeClient::new(&url, None, Duration::from_secs(5)).unwrap();
+		let error = client.post_tx(&tx, false).unwrap_err();
+		assert!(error.to_string().contains("failed to validate tx"));
+
+		let url = node_once(r#"{"Ok":null}"#);
+		let client = HTTPNodeClient::new(&url, None, Duration::from_secs(5)).unwrap();
+		client.post_tx(&tx, false).unwrap();
+	}
 }

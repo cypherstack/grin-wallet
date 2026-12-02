@@ -107,6 +107,24 @@ fn self_send_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 	api1.post_tx(mask1, &slate, false)?; // mines a block
 	bh += 1;
 
+	// The stored transaction is written in place of a temporary file,
+	// which must not be left behind, and is private to the owner.
+	let saved = PathBuf::from(test_dir).join("wallet1/wallet_data/saved_txs");
+	let names: Vec<_> = std::fs::read_dir(&saved)
+		.unwrap()
+		.map(|e| e.unwrap().file_name().into_string().unwrap())
+		.collect();
+	assert_eq!(names, vec![format!("{}.grintx", slate.id)]);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		let mode = std::fs::metadata(saved.join(&names[0]))
+			.unwrap()
+			.permissions()
+			.mode();
+		assert_eq!(mode & 0o777, 0o600);
+	}
+
 	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 3, false);
 	bh += 3;
 
@@ -200,10 +218,10 @@ fn late_lock_self_send_proof() -> Result<(), libwallet::Error> {
 	result
 }
 
-/// Cancelling the receiving half of a self-send must leave the send able
-/// to finalize: both halves share the slate id, and the stored context is
-/// the send's.
-fn self_send_cancel_receive_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
+/// Both halves of a self-send share a slate id. Cancelling either one
+/// cancels both in a single batch, after which the slate can neither be
+/// finalized nor received again, and the inputs are unlocked.
+fn self_send_cancel_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 	let mut wallet_proxy = create_wallet_proxy(test_dir);
 	let chain = wallet_proxy.chain.clone();
 	let stopper = wallet_proxy.running.clone();
@@ -229,40 +247,72 @@ fn self_send_cancel_receive_impl(test_dir: &'static str) -> Result<(), libwallet
 
 	let reward = core::consensus::REWARD;
 	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 10, false);
+	let (_, before) = api1.retrieve_summary_info(mask1, true, 1)?;
 
-	let args = InitTxArgs {
-		amount: reward * 2,
-		minimum_confirmations: 2,
-		max_outputs: 500,
-		num_change_outputs: 1,
-		selection_strategy_is_use_all: true,
-		..Default::default()
-	};
-	let mut slate = api1.init_send_tx(mask1, args)?;
-	api1.tx_lock_outputs(mask1, &slate)?;
-	wallet::controller::foreign_single_use(
-		wallet1.clone(),
-		PathBuf::from(test_dir),
-		mask1_i.clone(),
-		|api| {
-			slate = api.receive_tx(&slate, None, None)?;
-			Ok(())
-		},
-	)?;
+	for kind in [TxLogEntryType::TxReceived, TxLogEntryType::TxSent] {
+		let mut slate = api1.init_send_tx(
+			mask1,
+			InitTxArgs {
+				amount: reward * 2,
+				minimum_confirmations: 2,
+				max_outputs: 500,
+				num_change_outputs: 1,
+				selection_strategy_is_use_all: false,
+				..Default::default()
+			},
+		)?;
+		api1.tx_lock_outputs(mask1, &slate)?;
+		let original = slate.clone();
+		wallet::controller::foreign_single_use(
+			wallet1.clone(),
+			PathBuf::from(test_dir),
+			mask1_i.clone(),
+			|api| {
+				slate = api.receive_tx(&slate, None, None)?;
+				Ok(())
+			},
+		)?;
 
-	let (_, txs) = api1.retrieve_txs(mask1, false, None, Some(slate.id), None)?;
-	assert_eq!(txs.len(), 2);
-	let received = txs
-		.iter()
-		.find(|t| t.tx_type == TxLogEntryType::TxReceived)
-		.expect("the receiving half is logged");
-	api1.cancel_tx(mask1, Some(received.id), None)?;
+		let (_, txs) = api1.retrieve_txs(mask1, false, None, Some(slate.id), None)?;
+		assert_eq!(txs.len(), 2);
+		let half = txs
+			.iter()
+			.find(|t| t.tx_type == kind)
+			.expect("both halves are logged");
+		api1.cancel_tx(mask1, Some(half.id), None)?;
 
-	slate = api1.finalize_tx(mask1, &slate)?;
-	api1.post_tx(mask1, &slate, false)?;
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 5, false);
+		let (_, txs) = api1.retrieve_txs(mask1, false, None, Some(slate.id), None)?;
+		assert_eq!(txs.len(), 2);
+		assert!(txs.iter().all(|t| matches!(
+			t.tx_type,
+			TxLogEntryType::TxSentCancelled | TxLogEntryType::TxReceivedCancelled
+		)));
+		// Nothing left to cancel.
+		assert!(api1.cancel_tx(mask1, None, Some(slate.id)).is_err());
+		assert!(matches!(
+			api1.finalize_tx(mask1, &slate),
+			Err(libwallet::Error::TransactionWasCancelled(_))
+		));
+		wallet::controller::foreign_single_use(
+			wallet1.clone(),
+			PathBuf::from(test_dir),
+			mask1_i.clone(),
+			|api| {
+				assert!(matches!(
+					api.receive_tx(&original, None, None),
+					Err(libwallet::Error::TransactionWasCancelled(_))
+				));
+				Ok(())
+			},
+		)?;
 
-	// Cancelling the send itself still removes the context.
+		let (_, info) = api1.retrieve_summary_info(mask1, true, 1)?;
+		assert_eq!(info.total, before.total);
+		assert_eq!(info.amount_locked, 0);
+		assert_eq!(info.amount_awaiting_finalization, 0);
+	}
+
+	// Cancelling by slate id covers both halves at once.
 	let mut slate = api1.init_send_tx(
 		mask1,
 		InitTxArgs {
@@ -284,13 +334,14 @@ fn self_send_cancel_receive_impl(test_dir: &'static str) -> Result<(), libwallet
 			Ok(())
 		},
 	)?;
+	api1.cancel_tx(mask1, None, Some(slate.id))?;
 	let (_, txs) = api1.retrieve_txs(mask1, false, None, Some(slate.id), None)?;
-	let sent = txs
-		.iter()
-		.find(|t| t.tx_type == TxLogEntryType::TxSent)
-		.expect("the sending half is logged");
-	api1.cancel_tx(mask1, Some(sent.id), None)?;
-	assert!(api1.finalize_tx(mask1, &slate).is_err());
+	assert!(txs.iter().all(|t| matches!(
+		t.tx_type,
+		TxLogEntryType::TxSentCancelled | TxLogEntryType::TxReceivedCancelled
+	)));
+	let (_, info) = api1.retrieve_summary_info(mask1, true, 1)?;
+	assert_eq!(info.amount_locked, 0);
 
 	stopper.store(false, Ordering::Relaxed);
 	thread::sleep(Duration::from_millis(1000));
@@ -298,10 +349,91 @@ fn self_send_cancel_receive_impl(test_dir: &'static str) -> Result<(), libwallet
 }
 
 #[test]
-fn wallet_self_send_cancel_receive() {
-	let test_dir = "test_output/self_send_cancel_receive";
+fn wallet_self_send_cancel() {
+	let test_dir = "test_output/self_send_cancel";
 	setup(test_dir);
-	if let Err(e) = self_send_cancel_receive_impl(test_dir) {
+	if let Err(e) = self_send_cancel_impl(test_dir) {
+		panic!("Libwallet Error: {}", e);
+	}
+	clean_output_dir(test_dir);
+}
+
+/// When a self-send's TTL runs out, the refresh cancels both halves. The
+/// second half must not make the refresh fail.
+fn self_send_expire_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
+	let mut wallet_proxy = create_wallet_proxy(test_dir);
+	let chain = wallet_proxy.chain.clone();
+	let stopper = wallet_proxy.running.clone();
+
+	create_wallet_and_add!(
+		client1,
+		wallet1,
+		mask1_i,
+		test_dir,
+		"wallet1",
+		None,
+		&mut wallet_proxy,
+		true,
+		api1
+	);
+	let mask1 = (&mask1_i).as_ref();
+
+	thread::spawn(move || {
+		if let Err(e) = wallet_proxy.run() {
+			error!("Wallet Proxy error: {}", e);
+		}
+	});
+
+	let reward = core::consensus::REWARD;
+	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 10, false);
+	let (_, before) = api1.retrieve_summary_info(mask1, true, 1)?;
+
+	let mut slate = api1.init_send_tx(
+		mask1,
+		InitTxArgs {
+			amount: reward * 2,
+			minimum_confirmations: 2,
+			max_outputs: 500,
+			num_change_outputs: 1,
+			selection_strategy_is_use_all: false,
+			ttl_blocks: Some(2),
+			..Default::default()
+		},
+	)?;
+	api1.tx_lock_outputs(mask1, &slate)?;
+	wallet::controller::foreign_single_use(
+		wallet1.clone(),
+		PathBuf::from(test_dir),
+		mask1_i.clone(),
+		|api| {
+			slate = api.receive_tx(&slate, None, None)?;
+			Ok(())
+		},
+	)?;
+
+	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 3, false);
+	let (refreshed, info) = api1.retrieve_summary_info(mask1, true, 1)?;
+	assert!(refreshed);
+	assert_eq!(info.amount_locked, 0);
+	assert_eq!(info.total, before.total + 3 * reward);
+
+	let (_, txs) = api1.retrieve_txs(mask1, false, None, Some(slate.id), None)?;
+	assert_eq!(txs.len(), 2);
+	assert!(txs.iter().all(|t| matches!(
+		t.tx_type,
+		TxLogEntryType::TxSentCancelled | TxLogEntryType::TxReceivedCancelled
+	)));
+
+	stopper.store(false, Ordering::Relaxed);
+	thread::sleep(Duration::from_millis(1000));
+	Ok(())
+}
+
+#[test]
+fn wallet_self_send_expire() {
+	let test_dir = "test_output/self_send_expire";
+	setup(test_dir);
+	if let Err(e) = self_send_expire_impl(test_dir) {
 		panic!("Libwallet Error: {}", e);
 	}
 	clean_output_dir(test_dir);

@@ -422,21 +422,30 @@ where
 		let path = Path::new(&self.data_file_dir)
 			.join(TX_SAVE_DIR)
 			.join(filename);
-		let path_buf = Path::new(&path).to_path_buf();
-		// Private to the owner on Unix: the file holds the wallet's inputs,
-		// outputs and kernel for this transaction.
-		let mut opts = fs::OpenOptions::new();
-		opts.write(true).create(true).truncate(true);
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::OpenOptionsExt;
-			opts.mode(0o600);
+		let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+		let result = (|| -> Result<(), Error> {
+			let tx_hex = ser::ser_vec(tx, ser::ProtocolVersion(1))
+				.map_err(|e| Error::Backend(e.to_string()))?
+				.to_hex();
+			// Private to the owner on Unix: the file holds the wallet's inputs,
+			// outputs and kernel for this transaction.
+			let mut opts = fs::OpenOptions::new();
+			opts.write(true).create_new(true);
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::OpenOptionsExt;
+				opts.mode(0o600);
+			}
+			let mut stored_tx = opts.open(&tmp)?;
+			stored_tx.write_all(tx_hex.as_bytes())?;
+			stored_tx.sync_all()?;
+			fs::rename(&tmp, &path)?;
+			Ok(())
+		})();
+		if result.is_err() {
+			let _ = fs::remove_file(tmp);
 		}
-		let mut stored_tx = opts.open(path_buf)?;
-		let tx_hex = ser::ser_vec(tx, ser::ProtocolVersion(1)).unwrap().to_hex();
-		stored_tx.write_all(&tx_hex.as_bytes())?;
-		stored_tx.sync_all()?;
-		Ok(())
+		result
 	}
 
 	/// Retrieves a stored transaction.
