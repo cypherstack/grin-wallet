@@ -325,3 +325,92 @@ fn wallet_invoice_tx() -> Result<(), libwallet::Error> {
 	clean_output_dir(test_dir);
 	Ok(())
 }
+
+/// An invoice issued into an account other than the active one keeps a
+/// single history entry once it is finalized, and the entry records the
+/// final slate state.
+fn invoice_other_account_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
+	let mut wallet_proxy = create_wallet_proxy(test_dir);
+	let chain = wallet_proxy.chain.clone();
+	let stopper = wallet_proxy.running.clone();
+
+	create_wallet_and_add!(
+		client1,
+		wallet1,
+		mask1_i,
+		test_dir,
+		"wallet1",
+		None,
+		&mut wallet_proxy,
+		true,
+		api1
+	);
+	let mask1 = (&mask1_i).as_ref();
+	create_wallet_and_add!(
+		client2,
+		wallet2,
+		mask2_i,
+		test_dir,
+		"wallet2",
+		None,
+		&mut wallet_proxy,
+		true,
+		api2
+	);
+	let mask2 = (&mask2_i).as_ref();
+
+	thread::spawn(move || {
+		if let Err(e) = wallet_proxy.run() {
+			error!("Wallet Proxy error: {}", e);
+		}
+	});
+
+	let reward = core::consensus::REWARD;
+	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 10, false);
+
+	api2.create_account_path(mask2, "savings")?;
+	let mut slate = api2.issue_invoice_tx(
+		mask2,
+		IssueInvoiceTxArgs {
+			dest_acct_name: Some("savings".to_owned()),
+			amount: reward * 2,
+			..Default::default()
+		},
+	)?;
+	slate = api1.process_invoice_tx(
+		mask1,
+		&slate,
+		InitTxArgs {
+			amount: slate.amount,
+			minimum_confirmations: 2,
+			max_outputs: 500,
+			num_change_outputs: 1,
+			selection_strategy_is_use_all: true,
+			..Default::default()
+		},
+	)?;
+	api1.tx_lock_outputs(mask1, &slate)?;
+	slate = api2.finalize_tx(mask2, &slate)?;
+	assert_eq!(slate.state, SlateState::Invoice3);
+
+	api2.set_active_account(mask2, "savings")?;
+	let (_, txs) = api2.retrieve_txs(mask2, false, None, Some(slate.id), None)?;
+	assert_eq!(txs.len(), 1);
+	assert_eq!(txs[0].tx_slate_state, Some(SlateState::Invoice3));
+	api2.set_active_account(mask2, "default")?;
+	let (_, txs) = api2.retrieve_txs(mask2, false, None, Some(slate.id), None)?;
+	assert!(txs.is_empty());
+
+	stopper.store(false, Ordering::Relaxed);
+	thread::sleep(Duration::from_millis(200));
+	Ok(())
+}
+
+#[test]
+fn wallet_invoice_other_account() -> Result<(), libwallet::Error> {
+	let test_dir = "test_output/invoice_other_account";
+	setup(test_dir);
+	invoice_other_account_impl(test_dir)?;
+	clean_output_dir(test_dir);
+	Ok(())
+}

@@ -367,7 +367,7 @@ where
 	K: Keychain,
 {
 	let mut bad_records = 0;
-	let tx = wallet
+	let entries: Vec<_> = wallet
 		.tx_log_iter()?
 		.filter(|tx| {
 			if tx.is_err() {
@@ -376,11 +376,21 @@ where
 			tx.is_ok()
 		})
 		.map(|tx| tx.unwrap())
-		.find(|tx| tx.tx_slate_id == Some(slate.id));
+		.filter(|tx| tx.tx_slate_id == Some(slate.id))
+		.collect();
+	// Prefer the entry in the given account, and store the entry under its
+	// own account: saving it under another account's key leaves a second
+	// copy of it in the history.
+	let tx = entries
+		.iter()
+		.find(|tx| tx.parent_key_id == *parent_key_id)
+		.or_else(|| entries.first())
+		.cloned();
 	if let Some(mut tx) = tx {
 		let mut batch = wallet.batch(keychain_mask)?;
 		tx.tx_slate_state = Some(slate.state.clone());
-		batch.save_tx_log_entry(tx.clone(), parent_key_id)?;
+		let parent = tx.parent_key_id.clone();
+		batch.save_tx_log_entry(tx, &parent)?;
 		batch.commit()?;
 	} else {
 		return Err(Error::Backend(format!(
